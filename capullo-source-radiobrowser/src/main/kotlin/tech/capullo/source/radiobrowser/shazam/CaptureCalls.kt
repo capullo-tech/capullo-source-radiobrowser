@@ -6,6 +6,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import okhttp3.Call
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -78,11 +79,18 @@ internal suspend fun <T> captureRound(
 }
 
 /**
- * The body of [url] when it is a playlist (it starts with `#EXTM3U`), else null. Reads
+ * A playlist's text and the address that answered with it. The lines of the text are relative to
+ * that address (RFC 8216, 4.1), which after a redirect is not the address that was asked (RFC
+ * 3986, 5.1.3).
+ */
+internal class Playlist(val address: HttpUrl, val text: String)
+
+/**
+ * What [url] answers when that is a playlist (it starts with `#EXTM3U`), else null. Reads
  * [PLAYLIST_PROBE_BYTES] before it decides and never more than [PLAYLIST_MAX_BYTES]: [url] is a
  * station's address, and what answers there may be the live stream itself, which has no end.
  */
-internal fun CaptureCalls.playlistText(url: String): String? {
+internal fun CaptureCalls.playlist(url: String): Playlist? {
     val request = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
     return execute(request).use { response ->
         val source = response.body?.source() ?: return null
@@ -90,27 +98,29 @@ internal fun CaptureCalls.playlistText(url: String): String? {
         val head = source.buffer.snapshot().utf8()
         if (!head.trimStart('\uFEFF').trimStart().startsWith("#EXTM3U")) return null
         if (source.request(PLAYLIST_MAX_BYTES + 1)) return null
-        source.readUtf8().trimStart('\uFEFF')
+        Playlist(response.request.url, source.readUtf8().trimStart('\uFEFF'))
     }
 }
 
 /**
  * The content segments of the HLS stream at [url], oldest first, without the ad segments. Null
  * when [url] does not answer with an HLS playlist.
+ *
+ * Each line is resolved as an address against [Playlist.address]. Put behind the folder of [url]
+ * as text, a line with a path from the root gave `…/fip//accs3/…` (4 of 74 playlists of the most
+ * clicked HLS stations of radio-browser, 2026-12-01), and a relative line of a playlist that
+ * answered through a redirect was asked for at the address that only redirects (11 of 74 answer
+ * through one; for one of them that address gives 404).
  */
 internal fun CaptureCalls.hlsSegments(url: String): List<String>? {
-    val text = runCatching { playlistText(url) }.getOrNull() ?: return null
+    val playlist = runCatching { playlist(url) }.getOrNull() ?: return null
+    val text = playlist.text
 
     // Master playlist - recurse into first variant stream
     if (text.contains("#EXT-X-STREAM-INF")) {
-        val variantUrl = text.lines().firstOrNull { !it.startsWith("#") && it.isNotBlank() }
+        val variant = text.lines().firstOrNull { !it.startsWith("#") && it.isNotBlank() }
             ?: return null
-        val resolved = if (variantUrl.startsWith("http")) {
-            variantUrl
-        } else {
-            "${url.substringBeforeLast("/")}/$variantUrl"
-        }
-        return hlsSegments(resolved)
+        return hlsSegments(playlist.address.resolve(variant)?.toString() ?: return null)
     }
 
     // A plain .m3u starts with #EXTM3U too, and what it lists are the station's live streams, not
@@ -119,7 +129,6 @@ internal fun CaptureCalls.hlsSegments(url: String): List<String>? {
     if (!text.contains("#EXT-X-")) return null
 
     // Media playlist - collect content segments, skip ad segments
-    val baseUrl = url.substringBeforeLast("/")
     val segments = mutableListOf<String>()
     var isAd = false
     for (line in text.lines()) {
@@ -129,7 +138,7 @@ internal fun CaptureCalls.hlsSegments(url: String): List<String>? {
             line.startsWith("#EXTINF:") -> isAd = line.contains("VAST", ignoreCase = true)
 
             !line.startsWith("#") && line.isNotBlank() -> {
-                if (!isAd) segments.add(if (line.startsWith("http")) line else "$baseUrl/$line")
+                if (!isAd) playlist.address.resolve(line)?.let { segments.add(it.toString()) }
             }
         }
     }

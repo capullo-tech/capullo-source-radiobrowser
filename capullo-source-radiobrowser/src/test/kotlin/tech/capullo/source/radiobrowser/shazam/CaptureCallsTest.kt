@@ -41,8 +41,14 @@ class CaptureCallsTest {
         }
     }
 
-    /** Answers every GET with 200 and no length, then [body] writes until it returns or fails. */
-    private class Server(private val body: (Exchange) -> Unit) {
+    /**
+     * Answers a GET of a path in [redirects] with 302 to its value, and every other GET with 200
+     * and no length, then [body] writes until it returns or fails.
+     */
+    private class Server(
+        private val redirects: Map<String, String>,
+        private val body: (Exchange) -> Unit,
+    ) {
         private val socket = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
         val paths = CopyOnWriteArrayList<String>()
 
@@ -73,6 +79,13 @@ class CaptureCallsTest {
             arrived.release()
             try {
                 val out = client.getOutputStream()
+                val target = redirects[path]
+                if (target != null) {
+                    val head = "HTTP/1.1 302 Found\r\nLocation: $target\r\n" +
+                        "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(head.toByteArray())
+                    return
+                }
                 out.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".toByteArray())
                 out.flush()
                 body(Exchange(path, out, input))
@@ -93,7 +106,10 @@ class CaptureCallsTest {
     private val calls = CaptureCalls(client)
     private var server: Server? = null
 
-    private fun serve(body: (Exchange) -> Unit): Server = Server(body).also { server = it }
+    private fun serve(
+        redirects: Map<String, String> = emptyMap(),
+        body: (Exchange) -> Unit,
+    ): Server = Server(redirects, body).also { server = it }
 
     private fun text(vararg lines: String): (Exchange) -> Unit = { it.out.write(lines.joinToString("\n").toByteArray()) }
 
@@ -107,7 +123,7 @@ class CaptureCallsTest {
         val audio = ByteArray(4096) { 0x55 }
         val server = serve { while (true) it.out.write(audio) }
 
-        assertNull(calls.playlistText(server.url("/live.mp3")))
+        assertNull(calls.playlist(server.url("/live.mp3")))
         assertTrue(server.over.tryAcquire(5, TimeUnit.SECONDS))
     }
 
@@ -119,14 +135,14 @@ class CaptureCallsTest {
             while (true) it.out.write(lines)
         }
 
-        assertNull(calls.playlistText(server.url("/endless.m3u8")))
+        assertNull(calls.playlist(server.url("/endless.m3u8")))
         assertTrue(server.over.tryAcquire(5, TimeUnit.SECONDS))
     }
 
     @Test(timeout = 10_000)
     fun `a media playlist gives its segments, oldest first, without the ad segments`() {
         val server = serve(
-            text(
+            body = text(
                 "#EXTM3U",
                 "#EXT-X-VERSION:3",
                 "#EXT-X-TARGETDURATION:10",
@@ -163,8 +179,55 @@ class CaptureCallsTest {
     }
 
     @Test(timeout = 10_000)
+    fun `a segment named with a path from the root is asked for at the root`() {
+        val server = serve(
+            body = text(
+                "#EXTM3U",
+                "#EXT-X-TARGETDURATION:4",
+                "#EXTINF:4.0,",
+                "/accs3/fip/s1.ts",
+                "#EXTINF:4.0,",
+                "s2.ts",
+            ),
+        )
+
+        assertEquals(
+            listOf(server.url("/accs3/fip/s1.ts"), server.url("/fip/s2.ts")),
+            calls.hlsSegments(server.url("/fip/list.m3u8")),
+        )
+    }
+
+    @Test(timeout = 10_000)
+    fun `after a redirect the lines are relative to the address that answered`() {
+        val master = text("#EXTM3U", "#EXT-X-STREAM-INF:BANDWIDTH=64000", "low/list.m3u8")
+        val media = text("#EXTM3U", "#EXT-X-TARGETDURATION:10", "#EXTINF:10.0,", "s1.ts")
+        val server = serve(
+            redirects = mapOf(
+                "/api/station/" to "/cdn/ch2/master.m3u8",
+                "/cdn/ch2/low/list.m3u8" to "/edge/list.m3u8",
+            ),
+        ) { if (it.path == "/cdn/ch2/master.m3u8") master(it) else media(it) }
+
+        assertEquals(
+            listOf(server.url("/edge/s1.ts")),
+            calls.hlsSegments(server.url("/api/station/")),
+        )
+        assertEquals(
+            listOf(
+                "/api/station/",
+                "/cdn/ch2/master.m3u8",
+                "/cdn/ch2/low/list.m3u8",
+                "/edge/list.m3u8",
+            ),
+            server.paths,
+        )
+    }
+
+    @Test(timeout = 10_000)
     fun `a plain m3u names the station's stream, which is not a segment`() {
-        val server = serve(text("#EXTM3U", "#EXTINF:-1,Station", "http://127.0.0.1:9/live.mp3"))
+        val server = serve(
+            body = text("#EXTM3U", "#EXTINF:-1,Station", "http://127.0.0.1:9/live.mp3"),
+        )
 
         assertNull(calls.hlsSegments(server.url("/station.m3u")))
     }
@@ -190,7 +253,7 @@ class CaptureCallsTest {
 
     @Test(timeout = 10_000)
     fun `a cancelled round opens no further call`() {
-        val server = serve(text("#EXTM3U"))
+        val server = serve(body = text("#EXTM3U"))
         calls.cancel()
 
         assertThrows(IOException::class.java) {
