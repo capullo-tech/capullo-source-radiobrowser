@@ -6,6 +6,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -34,19 +35,26 @@ object AudioCapturer {
     suspend fun capture(streamUrl: String, context: Context): ShortArray? = withContext(Dispatchers.IO) {
         Log.d("Shazam", "capture: $streamUrl")
 
-        // Strategy 1: OkHttp direct download - grabs bytes at live edge immediately.
-        // MediaExtractor.setDataSource() pre-buffers live streams (can take 90+ seconds).
-        tryDownloadAndDecode(streamUrl, context)?.let { return@withContext it }
+        // The strategies block their thread. A round that is cancelled (the station changed, or
+        // was paused) has its HTTP call closed by captureRound, and the checks between the
+        // strategies keep it from starting the next one.
+        captureRound(http) { calls ->
+            // Strategy 1: OkHttp direct download - grabs bytes at live edge immediately.
+            // MediaExtractor.setDataSource() pre-buffers live streams (can take 90+ seconds).
+            tryDownloadAndDecode(calls, streamUrl, context)?.let { return@captureRound it }
+            ensureActive()
 
-        // Strategy 1b: HLS - fetch M3U8 playlist, download content segments directly.
-        // Strategy 1 rejects M3U8 content-type/magic; this resolves segments manually.
-        Log.d("Shazam", "capture: trying HLS segment strategy")
-        tryHlsCapture(streamUrl, context)?.let { return@withContext it }
+            // Strategy 1b: HLS - fetch M3U8 playlist, download content segments directly.
+            // Strategy 1 rejects M3U8 content-type/magic; this resolves segments manually.
+            Log.d("Shazam", "capture: trying HLS segment strategy")
+            tryHlsCapture(calls, streamUrl, context)?.let { return@captureRound it }
+            ensureActive()
 
-        Log.d("Shazam", "capture: trying MediaExtractor fallback")
+            Log.d("Shazam", "capture: trying MediaExtractor fallback")
 
-        // Strategy 2: MediaExtractor - last resort for unusual stream formats
-        tryDirectExtractor(streamUrl)
+            // Strategy 2: MediaExtractor - last resort for unusual stream formats
+            tryDirectExtractor(streamUrl)
+        }
     }
 
     private fun tryDirectExtractor(url: String): ShortArray? {
@@ -84,7 +92,7 @@ object AudioCapturer {
         }
     }
 
-    private fun tryDownloadAndDecode(url: String, context: Context): ShortArray? {
+    private fun tryDownloadAndDecode(calls: CaptureCalls, url: String, context: Context): ShortArray? {
         val tmp = File(context.cacheDir, "shazam_cap.tmp")
         try {
             val req = Request.Builder().url(url)
@@ -92,7 +100,7 @@ object AudioCapturer {
                 .header("Icy-MetaData", "0")
                 .build()
 
-            http.newCall(req).execute().use { resp ->
+            calls.execute(req).use { resp ->
                 if (!resp.isSuccessful) {
                     Log.w("Shazam", "download: HTTP ${resp.code}")
                     return null
@@ -168,8 +176,9 @@ object AudioCapturer {
         }
     }
 
-    private fun tryHlsCapture(playlistUrl: String, context: Context): ShortArray? {
-        val segments = resolveHlsSegments(playlistUrl) ?: return null
+    private fun tryHlsCapture(calls: CaptureCalls, playlistUrl: String, context: Context): ShortArray? {
+        val segments = calls.hlsSegments(playlistUrl) ?: return null
+        Log.d("Shazam", "hls: ${segments.size} content segments found")
         if (segments.isEmpty()) {
             Log.w("Shazam", "hls: no content segments")
             return null
@@ -184,7 +193,7 @@ object AudioCapturer {
                 Log.d("Shazam", "hls: fetching $segUrl")
                 runCatching {
                     Request.Builder().url(segUrl).header("User-Agent", "Mozilla/5.0").build()
-                        .let { http.newCall(it).execute() }.use { resp ->
+                        .let { calls.execute(it) }.use { resp ->
                             if (resp.isSuccessful) resp.body?.bytes()?.let { downloaded.add(it) }
                         }
                 }.onFailure { Log.w("Shazam", "hls: segment error: ${it.message}") }
@@ -242,41 +251,6 @@ object AudioCapturer {
         } finally {
             tmp.delete()
         }
-    }
-
-    private fun resolveHlsSegments(url: String): List<String>? {
-        val text = runCatching {
-            Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-                .let { http.newCall(it).execute() }.use { it.body?.string() }
-        }.getOrNull() ?: return null
-        if (!text.trimStart().startsWith("#EXTM3U")) return null
-
-        // Master playlist - recurse into first variant stream
-        if (text.contains("#EXT-X-STREAM-INF")) {
-            val variantUrl = text.lines().firstOrNull { !it.startsWith("#") && it.isNotBlank() } ?: return null
-            val resolved = if (variantUrl.startsWith("http")) {
-                variantUrl
-            } else {
-                "${url.substringBeforeLast("/")}/$variantUrl"
-            }
-            return resolveHlsSegments(resolved)
-        }
-
-        // Media playlist - collect content segments, skip ad segments
-        val baseUrl = url.substringBeforeLast("/")
-        val segments = mutableListOf<String>()
-        var isAd = false
-        for (line in text.lines()) {
-            when {
-                line.startsWith("#EXT-X-DISCONTINUITY") -> isAd = false
-                line.startsWith("#EXTINF:") -> isAd = line.contains("VAST", ignoreCase = true)
-                !line.startsWith("#") && line.isNotBlank() -> {
-                    if (!isAd) segments.add(if (line.startsWith("http")) line else "$baseUrl/$line")
-                }
-            }
-        }
-        Log.d("Shazam", "hls: ${segments.size} content segments found")
-        return segments
     }
 
     private fun decodeTrack(extractor: MediaExtractor, fmt: MediaFormat): ShortArray? {
