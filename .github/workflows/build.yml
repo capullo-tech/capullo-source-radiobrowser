@@ -35,6 +35,9 @@ jobs:
       - name: Check spotless
         working-directory: capullo-source-radiobrowser
         run: ./gradlew spotlessCheck --no-daemon
+      - name: Unit tests
+        working-directory: capullo-source-radiobrowser
+        run: ./gradlew :capullo-source-radiobrowser:testDebugUnitTest --no-daemon
       # ubuntu-latest ships the Android SDK; NewPipeExtractor resolves from jitpack.
       - name: Assemble harness APK
         working-directory: capullo-source-radiobrowser
