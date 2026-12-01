@@ -203,9 +203,10 @@ object AudioCapturer {
                 return null
             }
 
-            // Strip ID3/preamble from first segment, then concatenate
+            // Packed audio loses what stands before its first frame (an ID3 tag); a transport
+            // stream is kept whole. Then the segments are joined.
             val first = downloaded[0]
-            val trimStart = findFrameStart(first, first.size)
+            val trimStart = segmentStart(first)
             val totalSize = (first.size - trimStart) + downloaded.drop(1).sumOf { it.size }
             val combined = ByteArray(totalSize).also { buf ->
                 first.copyInto(buf, 0, trimStart)
@@ -371,19 +372,6 @@ object AudioCapturer {
                 codec.release()
             } catch (_: Exception) {}
         }
-    }
-
-    // Scan for first recognizable audio frame sync to discard Icecast/stream preamble bytes.
-    // ADTS AAC: 0xFF followed by 0xF0-0xFF (12-bit sync = 0xFFF).
-    // MP3:      0xFF followed by 0xE0-0xFF (11-bit sync = 0xFFE), but check layer bits too.
-    private fun findFrameStart(buf: ByteArray, size: Int): Int {
-        for (i in 0 until size - 3) {
-            if (buf[i] != 0xFF.toByte()) continue
-            val b1 = buf[i + 1].toInt() and 0xFF
-            if (b1 and 0xF0 == 0xF0) return i // ADTS AAC (0xFFF sync)
-            if (b1 and 0xE0 == 0xE0 && b1 and 0x06 != 0x00) return i // MP3 (0xFFE + non-free layer)
-        }
-        return 0
     }
 
     private fun toMono16k(pcm: ShortArray, channels: Int, srcRate: Int): ShortArray {
